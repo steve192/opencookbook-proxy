@@ -39,7 +39,7 @@ http {
     listen 8080;
     location / {
       default_type text/plain;
-      return 200 "$name uri=\$request_uri upgrade=\$http_upgrade connection=\$http_connection\n";
+      return 200 "$name uri=\$request_uri upgrade=\$http_upgrade connection=\$http_connection for=\$http_x_forwarded_for proto=\$http_x_forwarded_proto port=\$http_x_forwarded_port forwarded=\$http_forwarded\n";
     }
   }
 }
@@ -70,18 +70,24 @@ docker network create "$network" >/dev/null
 stub frontend
 stub backend
 
-# The proxy resolves its upstreams on startup, so it starts after the stubs.
-proxy=$(docker run -d --network "$network" -p 127.0.0.1::80 \
-  -e DEBUG_MODE=false -e MAX_UPLOAD_SIZE_MB=1 "$image")
-containers+=("$proxy")
-port=$(docker port "$proxy" 80/tcp | head -n 1 | sed 's/.*://')
-base="http://127.0.0.1:$port"
-for _ in $(seq 1 50); do
-  if curl -s -o /dev/null "$base/"; then
-    break
-  fi
-  sleep 0.2
-done
+# start [env...]: the proxy under test, at $base. It resolves its upstreams on startup, so it starts after the stubs.
+start() {
+  local env=() setting
+  for setting in "$@"; do env+=(-e "$setting"); done
+  proxy=$(docker run -d --network "$network" -p 127.0.0.1::80 \
+    -e DEBUG_MODE=false -e MAX_UPLOAD_SIZE_MB=1 "${env[@]}" "$image")
+  containers+=("$proxy")
+  base="http://127.0.0.1:$(docker port "$proxy" 80/tcp | head -n 1 | sed 's/.*://')"
+  for _ in $(seq 1 50); do
+    if curl -s -o /dev/null "$base/"; then
+      return
+    fi
+    sleep 0.2
+  done
+  fail "the proxy did not come up ($*)"
+}
+
+start
 
 echo "== routing"
 check / 200 '^frontend uri=/ '
@@ -98,8 +104,8 @@ check /h2-console/ 401
 
 echo "== websocket"
 CURL_ARGS="-H Upgrade:websocket -H Connection:Upgrade" \
-  check /api/v1/shopping/live 200 '^backend uri=/api/v1/shopping/live upgrade=websocket connection=upgrade$'
-check /api/v1/shopping/live 200 '^backend uri=/api/v1/shopping/live upgrade= connection=close$'
+  check /api/v1/shopping/live 200 '^backend uri=/api/v1/shopping/live upgrade=websocket connection=upgrade '
+check /api/v1/shopping/live 200 '^backend uri=/api/v1/shopping/live upgrade= connection=close '
 
 echo "== upload limit (MAX_UPLOAD_SIZE_MB=1)"
 head -c 500000 /dev/zero >"$tmp/small"
@@ -108,5 +114,37 @@ head -c 2000000 /dev/zero >"$tmp/large"
 # the status line.
 CURL_ARGS="-H Expect: --data-binary @$tmp/small" check /api/v1/recipe-images 200 '^backend '
 CURL_ARGS="-H Expect: --data-binary @$tmp/large" check /api/v1/recipe-images 413
+
+# forwarded <expected pattern> [curl arguments...]: what the backend is told about the visitor
+forwarded() {
+  local pattern=$1 line
+  shift
+  line=$(curl -s "$@" "$base/api/v1/x") || fail "forwarded: request failed"
+  grep -qE "$pattern" <<<"$line" || fail "forwarded: '$line' does not match '$pattern'"
+  echo "ok   forwarded ($pattern)"
+}
+
+# What a visitor sends to choose their address or scheme.
+spoof=(-H 'X-Forwarded-For: 198.51.100.7, 203.0.113.5' -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Port: 443'
+  -H 'Forwarded: for=192.0.2.1')
+peer=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$network")
+
+echo "== PROXY_HOPS unset: no proxy in front, nothing a visitor sends is read"
+forwarded "for=${peer//./\\.} proto=http port=80 forwarded=\$" "${spoof[@]}"
+
+echo "== PROXY_HOPS=1: the last address, and the scheme the proxy in front saw"
+start PROXY_HOPS=1
+forwarded 'for=203\.0\.113\.5 proto=https port=443 forwarded=$' "${spoof[@]}"
+forwarded "for=${peer//./\\.} proto=http port=80 "
+
+echo "== PROXY_HOPS=2: the second address from the right"
+start PROXY_HOPS=2
+forwarded 'for=198\.51\.100\.7 ' "${spoof[@]}"
+
+echo "== PROXY_HOPS=abc: refuses to start"
+bad=$(docker run -d -e PROXY_HOPS=abc "$image")
+containers+=("$bad")
+[ "$(docker wait "$bad")" != 0 ] || fail "started with PROXY_HOPS=abc"
+echo "ok   PROXY_HOPS=abc -> exits"
 
 echo "all checks passed"
