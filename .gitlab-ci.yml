@@ -6,7 +6,7 @@ package-docker-qa:
   stage: package
   resource_group: qa
   image:
-    name: gcr.io/kaniko-project/executor:debug
+    name: ghcr.io/osscontainertools/kaniko:debug
     entrypoint: [""]
   variables:
     REGISTRY_TAG: qa
