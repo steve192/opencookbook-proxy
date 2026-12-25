@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Starts the image in front of stub frontend and backend upstreams and checks where each
-# route ends up. The stubs run the image under test with their own config, so no other
-# image is pulled.
+# route ends up, also after the upstreams were recreated. The stubs run the image under
+# test with their own config, so no other image is pulled.
 # Usage: scripts/smoke-test-image.sh <image>
 set -euo pipefail
 
@@ -44,8 +44,8 @@ http {
   }
 }
 EOF
-  id=$(docker create --network "$network" --network-alias "$name" --entrypoint nginx "$image" \
-    -g 'daemon off;' -c /stub.conf)
+  id=$(docker create --network "$network" --network-alias "$name" --name "$network-$name" \
+    --entrypoint nginx "$image" -g 'daemon off;' -c /stub.conf)
   containers+=("$id")
   docker cp "$tmp/$name.conf" "$id:/stub.conf" >/dev/null
   docker start "$id" >/dev/null
@@ -67,10 +67,8 @@ check() {
 }
 
 docker network create "$network" >/dev/null
-stub frontend
-stub backend
 
-# start [env...]: the proxy under test, at $base. It resolves its upstreams on startup, so it starts after the stubs.
+# start [env...]: the proxy under test, at $base
 start() {
   local env=() setting
   for setting in "$@"; do env+=(-e "$setting"); done
@@ -87,7 +85,41 @@ start() {
   fail "the proxy did not come up ($*)"
 }
 
+# reaches <upstream> <path>: waits until the proxy gets an answer from the upstream
+reaches() {
+  local name=$1 path=$2
+  for _ in $(seq 1 75); do
+    if curl -s -m 2 "$base$path" | grep -q "^$name "; then
+      echo "ok   $path -> $name"
+      return
+    fi
+    sleep 0.2
+  done
+  fail "$path does not reach the $name"
+}
+
+address() {
+  docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"
+}
+
+# recreate <name>: replaces a stub by one with another address, as an update may do
+recreate() {
+  local name=$1 old
+  old=$(address "$network-$name")
+  docker rm -f "$network-$name" >/dev/null
+  # Takes the freed address.
+  containers+=("$(docker run -d --network "$network" --entrypoint sleep "$image" 600)")
+  stub "$name"
+  [ "$(address "$network-$name")" != "$old" ] || fail "the new $name got the address of the old one"
+}
+
+echo "== started before its upstreams"
 start
+check / 502
+stub frontend
+stub backend
+reaches frontend /
+reaches backend /api/v1/recipes
 
 echo "== routing"
 check / 200 '^frontend uri=/ '
@@ -115,6 +147,12 @@ head -c 2000000 /dev/zero >"$tmp/large"
 CURL_ARGS="-H Expect: --data-binary @$tmp/small" check /api/v1/recipe-images 200 '^backend '
 CURL_ARGS="-H Expect: --data-binary @$tmp/large" check /api/v1/recipe-images 413
 
+echo "== upstreams recreated with new addresses"
+recreate frontend
+recreate backend
+reaches frontend /
+reaches backend /api/v1/recipes
+
 # forwarded <expected pattern> [curl arguments...]: what the backend is told about the visitor
 forwarded() {
   local pattern=$1 line
@@ -134,11 +172,13 @@ forwarded "for=${peer//./\\.} proto=http port=80 forwarded=\$" "${spoof[@]}"
 
 echo "== PROXY_HOPS=1: the last address, and the scheme the proxy in front saw"
 start PROXY_HOPS=1
+reaches backend /api/v1/x
 forwarded 'for=203\.0\.113\.5 proto=https port=443 forwarded=$' "${spoof[@]}"
 forwarded "for=${peer//./\\.} proto=http port=80 "
 
 echo "== PROXY_HOPS=2: the second address from the right"
 start PROXY_HOPS=2
+reaches backend /api/v1/x
 forwarded 'for=198\.51\.100\.7 ' "${spoof[@]}"
 
 echo "== PROXY_HOPS=abc: refuses to start"
