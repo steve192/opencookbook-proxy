@@ -9,4 +9,5 @@ ENV MAX_UPLOAD_SIZE_MB=30
 ENV PROXY_HOPS=0
 COPY --chmod=755 proxy-hops.sh /docker-entrypoint.d/15-proxy-hops.sh
 COPY nginx.conf /etc/nginx/templates/nginx.conf.conf
-
+HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --start-interval=1s \
+  CMD curl -sf -o /dev/null http://127.0.0.1:8081/ || exit 1

@@ -68,7 +68,7 @@ check() {
 
 docker network create "$network" >/dev/null
 
-# start [env...]: the proxy under test, at $base
+# start [env...]: the proxy under test, at $base once its own HEALTHCHECK passes
 start() {
   local env=() setting
   for setting in "$@"; do env+=(-e "$setting"); done
@@ -77,12 +77,12 @@ start() {
   containers+=("$proxy")
   base="http://127.0.0.1:$(docker port "$proxy" 80/tcp | head -n 1 | sed 's/.*://')"
   for _ in $(seq 1 50); do
-    if curl -s -o /dev/null "$base/"; then
+    if [ "$(docker inspect -f '{{.State.Health.Status}}' "$proxy")" = healthy ]; then
       return
     fi
     sleep 0.2
   done
-  fail "the proxy did not come up ($*)"
+  fail "the proxy did not become healthy ($*)"
 }
 
 # reaches <upstream> <path>: waits until the proxy gets an answer from the upstream
